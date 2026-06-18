@@ -107,10 +107,10 @@ function connectSocket() {
     });
 
     socket.on('sim:state', ({ data, latencyMs, missionId, activeMission }) => {
-        lastSimLatency = latencyMs;
+        lastSimLatency = latencyMs || 0;
         lastStateUpdate = Date.now();
 
-        lunarScene.updateFromSimState(data);
+        lunarScene.updateFromSimState(data, latencyMs || 0);
 
         if (data.lander) {
             cesiumViewer.updateLanderPosition(

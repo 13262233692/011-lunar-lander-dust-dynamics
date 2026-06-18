@@ -56,9 +56,29 @@ class LunarScene {
         this.frameId = null;
 
         this.simState = null;
-        this.lerpSpeed = 0.25;
+        this.stateBuffer = [];
+        this.MAX_BUFFER = 30;
+        this.BUFFER_DELAY_TARGET = 0.08;
+        this.renderSimTime = 0;
+        this.lastRenderSimTime = 0;
+        this.clientStartTime = performance.now() / 1000;
+        this.latestServerSimTime = 0;
+        this.lastNetworkLatency = 0;
+
         this.displayedLanderPos = new THREE.Vector3();
         this.displayedLanderRot = new THREE.Euler();
+
+        this.dr_lander = {
+            pos: new THREE.Vector3(),
+            vel: new THREE.Vector3(),
+            acc: new THREE.Vector3(),
+            jerk: new THREE.Vector3(),
+            attitude: new THREE.Vector3(),
+            angularVel: new THREE.Vector3()
+        };
+        this.prevPredictedPos = new THREE.Vector3();
+        this.predictionHorizon = 0;
+        this.lerpSpeed = 0.25;
     }
 
     _setupLights() {
@@ -758,21 +778,131 @@ class LunarScene {
         });
     }
 
-    updateFromSimState(state) {
+    updateFromSimState(state, networkLatencyMs = 0) {
         if (!state) return;
+
+        const simTime = state.time;
+        const bufferEntry = {
+            t: simTime,
+            networkLatency: networkLatencyMs / 1000,
+            state: JSON.parse(JSON.stringify(state))
+        };
+
+        this.stateBuffer.push(bufferEntry);
+        this.stateBuffer.sort((a, b) => a.t - b.t);
+
+        while (this.stateBuffer.length > this.MAX_BUFFER) {
+            this.stateBuffer.shift();
+        }
+
+        if (this.latestServerSimTime === 0 && this.stateBuffer.length >= 2) {
+            this.renderSimTime = this.stateBuffer[0].t + this.BUFFER_DELAY_TARGET;
+        }
+
+        this.latestServerSimTime = Math.max(this.latestServerSimTime, simTime);
+        this.lastNetworkLatency = networkLatencyMs;
         this.simState = state;
+    }
+
+    _interpolateState(s0, s1, f) {
+        const out = JSON.parse(JSON.stringify(s0));
+        out.time = s0.t !== undefined ? s0.t + (s1.t - s0.t) * f : s0.time + (s1.time - s0.time) * f;
+
+        if (s0.lander && s1.lander) {
+            const l0 = s0.lander, l1 = s1.lander;
+            ['position', 'velocity', 'acceleration', 'attitude', 'angular_velocity'].forEach(key => {
+                if (l0[key] && l1[key]) {
+                    out.lander[key] = [
+                        l0[key][0] + (l1[key][0] - l0[key][0]) * f,
+                        l0[key][1] + (l1[key][1] - l0[key][1]) * f,
+                        l0[key][2] + (l1[key][2] - l0[key][2]) * f
+                    ];
+                }
+            });
+            out.lander.altitude = l0.altitude + (l1.altitude - l0.altitude) * f;
+            out.lander.thrust = l0.thrust + (l1.thrust - l0.thrust) * f;
+            out.lander.fuel = l0.fuel + (l1.fuel - l0.fuel) * f;
+            out.lander.impact_force = l0.impact_force + (l1.impact_force - l0.impact_force) * f;
+        }
+
+        out.stats = out.stats || {};
+        if (s0.stats && s1.stats) {
+            for (const k in s1.stats) {
+                if (typeof s1.stats[k] === 'number') {
+                    out.stats[k] = s0.stats[k] + (s1.stats[k] - s0.stats[k]) * f;
+                }
+            }
+        }
+
+        if (f >= 0.5) {
+            out.soil_particles = s1.soil_particles;
+            out.dust_particles = s1.dust_particles;
+            out.lander = out.lander || s1.lander;
+            out.lander.landed = s1.lander?.landed ?? out.lander?.landed;
+        } else {
+            out.soil_particles = s0.soil_particles;
+            out.dust_particles = s0.dust_particles;
+            out.lander = out.lander || s0.lander;
+            out.lander.landed = s0.lander?.landed ?? out.lander?.landed;
+        }
+
+        return out;
+    }
+
+    _deadReckonPredict(state, dt) {
+        const out = JSON.parse(JSON.stringify(state));
+        out.time = state.time + dt;
+
+        if (!state.lander) return out;
+        const l = state.lander;
+
+        const pos = l.position || [0, 0, 0];
+        const vel = l.velocity || [0, 0, 0];
+        const acc = l.acceleration || [0, 0, 0];
+        const jerk = l.jerk || [0, 0, 0];
+
+        const dt2 = dt * dt;
+        const dt3 = dt2 * dt;
+
+        out.lander.position = [
+            pos[0] + vel[0] * dt + 0.5 * acc[0] * dt2 + (jerk[0] * dt3) / 6,
+            pos[1] + vel[1] * dt + 0.5 * acc[1] * dt2 + (jerk[1] * dt3) / 6,
+            pos[2] + vel[2] * dt + 0.5 * acc[2] * dt2 + (jerk[2] * dt3) / 6
+        ];
+
+        out.lander.velocity = [
+            vel[0] + acc[0] * dt + 0.5 * jerk[0] * dt2,
+            vel[1] + acc[1] * dt + 0.5 * jerk[1] * dt2,
+            vel[2] + acc[2] * dt + 0.5 * jerk[2] * dt2
+        ];
+
+        out.lander.altitude = Math.max(0, l.altitude + (vel[1] * dt + 0.5 * acc[1] * dt2));
+
+        if (l.attitude && l.angular_velocity) {
+            out.lander.attitude = [
+                l.attitude[0] + l.angular_velocity[0] * dt,
+                l.attitude[1] + l.angular_velocity[1] * dt,
+                l.attitude[2] + l.angular_velocity[2] * dt
+            ];
+        }
+
+        return out;
+    }
+
+    _applyRenderState(state) {
+        if (!state) return;
 
         if (state.lander && this.landerMesh) {
             const lp = state.lander.position;
             const targetPos = new THREE.Vector3(lp[0], lp[1], lp[2]);
-            this.displayedLanderPos.lerp(targetPos, this.lerpSpeed);
+            this.displayedLanderPos.lerp(targetPos, 0.6);
             this.landerMesh.position.copy(this.displayedLanderPos);
 
             const att = state.lander.attitude || [0, 0, 0];
             const targetRot = new THREE.Euler(att[0] * 0.3, att[1] * 0.5, att[2] * 0.3);
-            this.displayedLanderRot.x += (targetRot.x - this.displayedLanderRot.x) * this.lerpSpeed;
-            this.displayedLanderRot.y += (targetRot.y - this.displayedLanderRot.y) * this.lerpSpeed;
-            this.displayedLanderRot.z += (targetRot.z - this.displayedLanderRot.z) * this.lerpSpeed;
+            this.displayedLanderRot.x += (targetRot.x - this.displayedLanderRot.x) * 0.6;
+            this.displayedLanderRot.y += (targetRot.y - this.displayedLanderRot.y) * 0.6;
+            this.displayedLanderRot.z += (targetRot.z - this.displayedLanderRot.z) * 0.6;
             this.landerMesh.rotation.copy(this.displayedLanderRot);
 
             if (this.thrustFlame) {
@@ -917,6 +1047,46 @@ class LunarScene {
                     m.userData.label.lookAt(this.camera.position);
                 }
             });
+
+            if (this.stateBuffer.length >= 2 && this.latestServerSimTime > 0) {
+                this.renderSimTime += delta;
+
+                const maxAhead = this.latestServerSimTime + 0.3;
+                if (this.renderSimTime > maxAhead) {
+                    this.renderSimTime = maxAhead;
+                }
+
+                let i0 = 0, i1 = this.stateBuffer.length - 1;
+                for (let i = 0; i < this.stateBuffer.length - 1; i++) {
+                    if (this.stateBuffer[i].t <= this.renderSimTime &&
+                        this.stateBuffer[i + 1].t >= this.renderSimTime) {
+                        i0 = i;
+                        i1 = i + 1;
+                        break;
+                    }
+                }
+
+                const s0 = this.stateBuffer[i0];
+                const s1 = this.stateBuffer[i1];
+                let predictedState;
+
+                if (i0 !== i1 && (s1.t - s0.t) > 1e-6) {
+                    const f = (this.renderSimTime - s0.t) / (s1.t - s0.t);
+                    const clampedF = Math.max(0, Math.min(1, f));
+                    predictedState = this._interpolateState(s0.state, s1.state, clampedF);
+                    this.predictionHorizon = 0;
+                } else if (this.renderSimTime > s1.t) {
+                    const horizon = this.renderSimTime - s1.t;
+                    predictedState = this._deadReckonPredict(s1.state, horizon);
+                    this.predictionHorizon = horizon;
+                } else {
+                    predictedState = s0.state;
+                    this.predictionHorizon = 0;
+                }
+
+                this._applyRenderState(predictedState);
+                this.lastRenderSimTime = this.renderSimTime;
+            }
 
             this.renderer.render(this.scene, this.camera);
         };
