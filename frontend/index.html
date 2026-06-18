@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>月球探测器着陆与月壤扰动模拟系统</title>
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <div id="cesiumContainer"></div>
+    <canvas id="threeCanvas"></canvas>
+    
+    <div id="control-panel">
+      <h2>🚀 着陆任务控制台</h2>
+      
+      <div class="section">
+        <h3>📍 着陆点选择</h3>
+        <div id="landing-sites"></div>
+        <button id="btn-add-site">+ 新增着陆点</button>
+      </div>
+      
+      <div class="section">
+        <h3>🎮 任务控制</h3>
+        <div class="btn-group">
+          <button id="btn-start" class="primary">开始着陆</button>
+          <button id="btn-pause">暂停</button>
+          <button id="btn-reset">重置</button>
+        </div>
+        <div class="slider-group">
+          <label>模拟速度: <span id="speed-value">1.0x</span></label>
+          <input type="range" id="speed-slider" min="0.1" max="5" step="0.1" value="1" />
+        </div>
+      </div>
+      
+      <div class="section">
+        <h3>📡 遥测数据</h3>
+        <div class="telemetry-grid">
+          <div class="telemetry-item">
+            <span class="label">高度</span>
+            <span id="telem-altitude" class="value">0.00 m</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">速度</span>
+            <span id="telem-velocity" class="value">0.00 m/s</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">加速度</span>
+            <span id="telem-accel" class="value">0.00 m/s²</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">姿态角</span>
+            <span id="telem-attitude" class="value">0.0°</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">燃料</span>
+            <span id="telem-fuel" class="value">100%</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">着陆冲击</span>
+            <span id="telem-impact" class="value">- kN</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">尘埃粒子</span>
+            <span id="telem-dust" class="value">0</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">延迟</span>
+            <span id="telem-latency" class="value">- ms</span>
+          </div>
+        </div>
+      </div>
+      
+      <div class="section">
+        <h3>📊 任务状态</h3>
+        <div id="mission-status" class="status">待机中</div>
+        <div id="mission-log" class="log"></div>
+      </div>
+    </div>
+    
+    <div id="view-toggle">
+      <button id="btn-view-three" class="active">Three.js 近景</button>
+      <button id="btn-view-cesium">Cesium 全局</button>
+      <button id="btn-view-split">分屏视图</button>
+    </div>
+  </div>
+  
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "name": "lunar-lander-dust-dynamics",
+  "version": "1.0.0",
+  "description": "月球探测器自主着陆与月壤扰动模拟系统",
+  "private": true,
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "install:all": "npm install && cd simulation && pip install -r requirements.txt",
+    "dev": "concurrently -n BACKEND,FRONTEND,SIM -c blue,green,magenta \"npm:dev:backend\" \"npm:dev:frontend\" \"npm:dev:sim\"",
+    "dev:backend": "cd backend && npm run dev",
+    "dev:frontend": "cd frontend && npm run dev",
+    "dev:sim": "cd simulation && python sph_engine.py",
+    "start": "concurrently -n BACKEND,FRONTEND,SIM -c blue,green,magenta \"npm:start:backend\" \"npm:start:frontend\" \"npm:start:sim\"",
+    "start:backend": "cd backend && npm start",
+    "start:frontend": "cd frontend && npm start",
+    "start:sim": "cd simulation && python sph_engine.py"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
