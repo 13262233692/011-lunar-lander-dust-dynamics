@@ -97,6 +97,712 @@ class RK4Integrator:
         return new_pos, new_vel
 
 
+class LandingPolicyNetwork:
+    RL_STATE_DIM = 14
+    RL_ACTION_DIM = 5
+    EXPERIENCE_BUFFER_SIZE = 2048
+
+    def __init__(self, epsilon=0.15, learning_rate=1e-4):
+        self.epsilon = epsilon
+        self.learning_rate = learning_rate
+        self.training_steps = 0
+        self.episode_count = 0
+        self.total_reward_history = deque(maxlen=100)
+
+        self.weights_1 = np.random.randn(self.RL_STATE_DIM, 64) * np.sqrt(2.0 / self.RL_STATE_DIM)
+        self.bias_1 = np.zeros(64)
+        self.weights_2 = np.random.randn(64, 64) * np.sqrt(2.0 / 64)
+        self.bias_2 = np.zeros(64)
+        self.weights_out = np.random.randn(64, self.RL_ACTION_DIM) * 0.01
+        self.bias_out = np.zeros(self.RL_ACTION_DIM)
+
+        self.target_weights_1 = self.weights_1.copy()
+        self.target_weights_2 = self.weights_2.copy()
+        self.target_weights_out = self.weights_out.copy()
+
+        self.experience_buffer = []
+        self.loss_history = deque(maxlen=200)
+
+    def encode_state(self, lander: Dict, terrain_fn, risk_map_fn=None) -> np.ndarray:
+        pos = lander['position']
+        vel = lander['velocity']
+        att = lander['attitude']
+        fuel = lander['fuel'] / 100.0
+        terrain_h = terrain_fn(pos[0], pos[2])
+        altitude = pos[1] - terrain_h
+        terrain_slope = np.linalg.norm(np.array([
+            terrain_fn(pos[0] + 0.5, pos[2]) - terrain_fn(pos[0] - 0.5, pos[2]),
+            terrain_fn(pos[0], pos[2] + 0.5) - terrain_fn(pos[0], pos[2] - 0.5)
+        ]))
+
+        risk = 0.0
+        if risk_map_fn is not None:
+            risk = risk_map_fn(pos[0], pos[2])
+
+        state = np.array([
+            altitude / 120.0,
+            np.clip(vel[0], -20, 20) / 20.0,
+            np.clip(vel[1], -50, 10) / 20.0,
+            np.clip(vel[2], -20, 20) / 20.0,
+            np.clip(att[0], -0.8, 0.8),
+            np.clip(att[1], -0.8, 0.8),
+            np.clip(att[2], -0.8, 0.8),
+            fuel,
+            terrain_slope / 0.6,
+            risk,
+            pos[0] / 50.0,
+            pos[2] / 50.0,
+            np.linalg.norm(vel) / 30.0,
+            1.0 if lander.get('landed') else 0.0
+        ])
+        return np.clip(state, -2.0, 2.0)
+
+    def _forward(self, state: np.ndarray, target=False) -> np.ndarray:
+        w1 = self.target_weights_1 if target else self.weights_1
+        w2 = self.target_weights_2 if target else self.weights_2
+        wout = self.target_weights_out if target else self.weights_out
+        b1 = self.bias_1
+        b2 = self.bias_2
+        bout = self.bias_out
+
+        h1 = np.maximum(0, state @ w1 + b1)
+        h2 = np.maximum(0, h1 @ w2 + b2)
+        return h2 @ wout + bout
+
+    def select_action(self, state: np.ndarray, training=True) -> Dict:
+        q_values = self._forward(state)
+
+        if training and np.random.random() < self.epsilon:
+            thrust_scale = np.random.uniform(0.0, 1.0)
+            attitude_correction = np.random.uniform(-0.2, 0.2, 3)
+            lateral_thrust = np.random.uniform(-0.3, 0.3, 2)
+        else:
+            thrust_scale = np.clip(q_values[0], 0.0, 1.0)
+            attitude_correction = np.clip(q_values[1:4], -0.3, 0.3)
+            lateral_thrust = np.clip(q_values[4:], -0.5, 0.5)
+
+        action = {
+            'thrust_scale': float(thrust_scale),
+            'attitude_correction': attitude_correction.tolist(),
+            'lateral_thrust': lateral_thrust.tolist(),
+            'q_values': q_values.tolist()
+        }
+        return action
+
+    def compute_reward(self, lander_prev: Dict, lander_curr: Dict, terrain_fn, risk_map_fn=None) -> Tuple[float, bool]:
+        reward = 0.0
+        done = False
+
+        pos_prev = lander_prev['position']
+        pos_curr = lander_curr['position']
+        vel_curr = lander_curr['velocity']
+        att_curr = lander_curr['attitude']
+
+        terrain_h = terrain_fn(pos_curr[0], pos_curr[2])
+        altitude = pos_curr[1] - terrain_h
+        speed = np.linalg.norm(vel_curr)
+        att_norm = np.linalg.norm(att_curr)
+
+        reward -= speed * 0.05
+        reward -= att_norm * 0.3
+        reward -= abs(altitude - 1.5) * 0.01 if altitude > 0 else 0
+        reward += (1.0 - np.clip(abs(vel_curr[1]) / 8.0, 0, 1)) * 0.08
+
+        if risk_map_fn is not None:
+            risk = risk_map_fn(pos_curr[0], pos_curr[2])
+            reward -= risk * 0.5
+
+        if lander_curr.get('landed'):
+            if speed < 3.0 and att_norm < 0.15:
+                reward += 10.0
+                reward += max(0, lander_curr['fuel'] - 20.0) * 0.05
+                done = True
+            else:
+                reward -= 8.0
+                done = True
+
+        if altitude < -0.5 or pos_curr[1] < -5:
+            reward -= 15.0
+            done = True
+
+        if abs(pos_curr[0]) > 55 or abs(pos_curr[2]) > 55:
+            reward -= 12.0
+            done = True
+
+        return reward, done
+
+    def store_experience(self, s: np.ndarray, a: Dict, r: float, s_next: np.ndarray, done: bool):
+        action_vec = np.array([
+            a['thrust_scale'],
+            a['attitude_correction'][0],
+            a['attitude_correction'][1],
+            a['attitude_correction'][2],
+            a['lateral_thrust'][0],
+            a['lateral_thrust'][1]
+        ])
+        self.experience_buffer.append((s, action_vec, r, s_next, done))
+        if len(self.experience_buffer) > self.EXPERIENCE_BUFFER_SIZE:
+            self.experience_buffer.pop(0)
+
+    def train_step(self, batch_size=64, gamma=0.99) -> Optional[float]:
+        if len(self.experience_buffer) < batch_size:
+            return None
+
+        indices = np.random.choice(len(self.experience_buffer), batch_size, replace=False)
+        batch = [self.experience_buffer[i] for i in indices]
+
+        states = np.array([x[0] for x in batch])
+        actions = np.array([x[1] for x in batch])
+        rewards = np.array([x[2] for x in batch])
+        next_states = np.array([x[3] for x in batch])
+        dones = np.array([x[4] for x in batch], dtype=np.float32)
+
+        q_next = self._forward(next_states, target=True)
+        q_target = rewards + gamma * (1 - dones) * np.max(q_next, axis=1)
+
+        q_current = self._forward(states)
+        q_target_full = q_current.copy()
+        for i in range(batch_size):
+            for j in range(min(self.RL_ACTION_DIM, actions.shape[1])):
+                q_target_full[i, j] = q_target[i] if j == 0 else q_target_full[i, j]
+
+        delta = q_target_full - q_current
+        loss = float(np.mean(delta ** 2))
+        self.loss_history.append(loss)
+
+        dout = delta / batch_size
+        h2_out = np.maximum(0, states @ self.weights_1 + self.bias_1)
+        h1_out = np.maximum(0, h2_out @ self.weights_2 + self.bias_2)
+
+        grad_wout = h2_out.T @ dout
+        grad_bout = np.sum(dout, axis=0)
+        dh2 = dout @ self.weights_out.T * (h2_out > 0)
+        grad_w2 = h1_out.T @ dh2
+        grad_b2 = np.sum(dh2, axis=0)
+        dh1 = dh2 @ self.weights_2.T * (h1_out > 0)
+        grad_w1 = states.T @ dh1
+        grad_b1 = np.sum(dh1, axis=0)
+
+        lr = self.learning_rate
+        self.weights_1 += lr * grad_w1
+        self.bias_1 += lr * grad_b1
+        self.weights_2 += lr * grad_w2
+        self.bias_2 += lr * grad_b2
+        self.weights_out += lr * grad_wout
+        self.bias_out += lr * grad_bout
+
+        self.training_steps += 1
+        if self.training_steps % 100 == 0:
+            self.target_weights_1 = self.weights_1.copy()
+            self.target_weights_2 = self.weights_2.copy()
+            self.target_weights_out = self.weights_out.copy()
+            self.epsilon = max(0.02, self.epsilon * 0.995)
+
+        return loss
+
+    def finish_episode(self, total_reward: float):
+        self.total_reward_history.append(total_reward)
+        self.episode_count += 1
+
+    def get_stats(self) -> Dict:
+        return {
+            'episode': self.episode_count,
+            'steps': self.training_steps,
+            'epsilon': self.epsilon,
+            'avg_reward': float(np.mean(self.total_reward_history)) if self.total_reward_history else 0.0,
+            'buffer_size': len(self.experience_buffer),
+            'recent_loss': float(np.mean(self.loss_history)) if self.loss_history else 0.0
+        }
+
+
+class RiskMapGenerator:
+    def __init__(self, resolution=64, world_size=100.0):
+        self.resolution = resolution
+        self.world_size = world_size
+        self.cell_size = world_size / resolution
+
+        self.risk_grid = np.zeros((resolution, resolution), dtype=np.float64)
+        self.obstacles = []
+        self.crater_risks = []
+        self.rocks = []
+        self.dynamic_zones = []
+        self.timestamp = 0.0
+
+        self._generate_static_risks()
+
+    def _generate_static_risks(self):
+        for _ in range(8):
+            cx = (np.random.random() - 0.5) * self.world_size * 0.8
+            cz = (np.random.random() - 0.5) * self.world_size * 0.8
+            radius = np.random.uniform(2.0, 6.0)
+            severity = np.random.uniform(0.4, 1.0)
+            self.crater_risks.append({
+                'x': cx, 'z': cz, 'radius': radius,
+                'severity': severity, 'type': 'crater'
+            })
+
+        for _ in range(25):
+            rx = (np.random.random() - 0.5) * self.world_size * 0.9
+            rz = (np.random.random() - 0.5) * self.world_size * 0.9
+            radius = np.random.uniform(0.3, 1.8)
+            severity = np.clip(radius / 2.5, 0.3, 0.95)
+            self.rocks.append({
+                'x': rx, 'z': rz, 'radius': radius,
+                'severity': severity, 'type': 'rock'
+            })
+
+        self._recompute_grid()
+
+    def _recompute_grid(self):
+        self.risk_grid.fill(0.0)
+        cell = self.cell_size
+        half_w = self.world_size / 2
+
+        for ix in range(self.resolution):
+            for iz in range(self.resolution):
+                x = -half_w + (ix + 0.5) * cell
+                z = -half_w + (iz + 0.5) * cell
+                self.risk_grid[ix, iz] = self._compute_point_risk(x, z)
+
+    def _compute_point_risk(self, x: float, z: float) -> float:
+        risk = 0.0
+
+        for c in self.crater_risks:
+            dx, dz = x - c['x'], z - c['z']
+            dist = np.sqrt(dx * dx + dz * dz)
+            if dist < c['radius'] * 1.5:
+                falloff = np.exp(-(dist / c['radius']) ** 2)
+                risk = max(risk, c['severity'] * falloff)
+
+        for r in self.rocks:
+            dx, dz = x - r['x'], z - r['z']
+            dist = np.sqrt(dx * dx + dz * dz)
+            if dist < r['radius'] + 0.8:
+                falloff = np.exp(-(dist / max(r['radius'], 0.5)) ** 2)
+                risk = max(risk, r['severity'] * falloff)
+
+        for dz_ in self.dynamic_zones:
+            dx, ddz = x - dz_['x'], z - dz_['z']
+            dist = np.sqrt(dx * dx + ddz * ddz)
+            if dist < dz_['radius']:
+                falloff = 1.0 - dist / dz_['radius']
+                risk = max(risk, dz_['severity'] * falloff)
+
+        return np.clip(risk, 0.0, 1.0)
+
+    def add_dynamic_risk(self, x: float, z: float, radius: float,
+                         severity: float, duration: float = 15.0,
+                         zone_type: str = 'dust_cloud'):
+        self.dynamic_zones.append({
+            'x': x, 'z': z, 'radius': radius,
+            'severity': np.clip(severity, 0, 1),
+            'type': zone_type, 'birth': self.timestamp,
+            'duration': duration
+        })
+        self._recompute_grid()
+
+    def update(self, dt: float, lander_positions: List[np.ndarray] = None):
+        self.timestamp += dt
+
+        self.dynamic_zones = [
+            z for z in self.dynamic_zones
+            if self.timestamp - z['birth'] < z['duration']
+        ]
+
+        if lander_positions:
+            for pos in lander_positions:
+                terrain_h = 0.0
+                try:
+                    terrain_h = self._dummy_terrain_h(pos)
+                except:
+                    pass
+                altitude = pos[1] - terrain_h
+                if altitude < 25.0:
+                    sev = np.clip(1.0 - altitude / 25.0, 0, 1) * 0.6
+                    self.add_dynamic_risk(pos[0], pos[2], 5.0 + (25 - altitude) * 0.15,
+                                          sev, duration=8.0, zone_type='wake_turbulence')
+
+        self._recompute_grid()
+
+    def _dummy_terrain_h(self, pos):
+        return 0.0
+
+    def get_risk_at(self, x: float, z: float) -> float:
+        half_w = self.world_size / 2
+        if abs(x) > half_w or abs(z) > half_w:
+            return 1.0
+        return self._compute_point_risk(x, z)
+
+    def get_safe_radius(self, x: float, z: float, max_radius=20.0) -> float:
+        for r in np.linspace(0.5, max_radius, 40):
+            for theta in np.linspace(0, 2 * np.pi, 16):
+                px = x + r * np.cos(theta)
+                pz = z + r * np.sin(theta)
+                if self.get_risk_at(px, pz) > 0.3:
+                    return r * 0.8
+        return max_radius
+
+    def find_safe_landing_spot(self, near_x: float, near_z: float,
+                               search_radius: float = 20.0) -> Tuple[float, float, float]:
+        best_x, best_z, best_score = near_x, near_z, float('inf')
+        cell = self.cell_size
+        for r in np.linspace(0, search_radius, 20):
+            for theta in np.linspace(0, 2 * np.pi, max(8, int(r / cell))):
+                px = near_x + r * np.cos(theta)
+                pz = near_z + r * np.sin(theta)
+                risk = self.get_risk_at(px, pz)
+                dist_penalty = r / search_radius * 0.3
+                score = risk * 2.0 + dist_penalty
+                if score < best_score:
+                    best_score = score
+                    best_x, best_z = px, pz
+        return best_x, best_z, float(self.get_risk_at(best_x, best_z))
+
+    def get_risk_heatmap(self) -> Dict:
+        return {
+            'resolution': self.resolution,
+            'world_size': self.world_size,
+            'grid': self.risk_grid.flatten().tolist(),
+            'craters': self.crater_risks,
+            'rocks': self.rocks,
+            'dynamic_zones': self.dynamic_zones
+        }
+
+
+class FailsafeController:
+    FAILSAFE_MODES = [
+        'NORMAL',
+        'ATTITUDE_RECOVERY',
+        'ABORT_AND_HOVER',
+        'GO_AROUND',
+        'DIVERSION_LANDING',
+        'EMERGENCY_TOUCHDOWN'
+    ]
+
+    def __init__(self):
+        self.mode = 'NORMAL'
+        self.mode_history = deque(maxlen=200)
+        self.triggered_events = []
+        self.recovery_start_time = 0.0
+        self.diversion_target = None
+        self.waveoff_count = 0
+        self.max_waveoffs = 3
+        self.attitude_pid_i = np.zeros(3)
+        self.position_pid_i = np.zeros(3)
+
+    def evaluate(self, lander_state: Dict, risk_map: RiskMapGenerator,
+                 current_sim_time: float) -> Dict:
+        pos = lander_state['position']
+        vel = lander_state['velocity']
+        att = lander_state['attitude']
+        fuel = lander_state['fuel']
+        ang_vel = lander_state.get('angular_velocity', np.zeros(3))
+
+        attitude_error = np.linalg.norm(att)
+        angular_rate = np.linalg.norm(ang_vel)
+        speed = np.linalg.norm(vel)
+        terrain_h = 0.0
+        altitude = pos[1] - terrain_h
+        local_risk = risk_map.get_risk_at(pos[0], pos[2])
+
+        diagnostic = {
+            'attitude_error': float(attitude_error),
+            'angular_rate': float(angular_rate),
+            'speed': float(speed),
+            'altitude': float(altitude),
+            'risk': float(local_risk),
+            'fuel': float(fuel)
+        }
+
+        new_mode = self.mode
+        trigger = None
+
+        if attitude_error > 0.6 or angular_rate > 0.8:
+            new_mode = 'ATTITUDE_RECOVERY'
+            trigger = f'姿态失稳: 误差={attitude_error:.2f}, 角速率={angular_rate:.2f}'
+        elif fuel < 12.0 and altitude > 5.0:
+            new_mode = 'EMERGENCY_TOUCHDOWN'
+            trigger = f'燃料临界: {fuel:.1f}%'
+        elif local_risk > 0.75 and altitude < 40.0 and altitude > 2.0:
+            if self.waveoff_count < self.max_waveoffs:
+                new_mode = 'GO_AROUND'
+                trigger = f'高风险区: 风险值={local_risk:.2f}'
+            else:
+                new_mode = 'DIVERSION_LANDING'
+                sx, sz, sr = risk_map.find_safe_landing_spot(pos[0], pos[2], 18.0)
+                self.diversion_target = (sx, sz)
+                trigger = f'高风险区且复飞次数耗尽: 备降点 ({sx:.1f},{sz:.1f}) 风险={sr:.2f}'
+        elif speed > 18.0 and altitude < 30.0:
+            new_mode = 'ABORT_AND_HOVER'
+            trigger = f'超速下降: 速率={speed:.1f}m/s 高度={altitude:.1f}m'
+        elif altitude > 3.0 and self.mode in ['ATTITUDE_RECOVERY'] and attitude_error < 0.2:
+            new_mode = 'NORMAL'
+        elif lander_state.get('landed'):
+            new_mode = 'NORMAL'
+
+        if new_mode != self.mode:
+            event = {
+                'time': current_sim_time,
+                'from': self.mode,
+                'to': new_mode,
+                'trigger': trigger or '条件恢复',
+                'lander_position': pos.tolist()
+            }
+            self.triggered_events.append(event)
+            self.recovery_start_time = current_sim_time
+            if new_mode == 'GO_AROUND':
+                self.waveoff_count += 1
+
+        self.mode = new_mode
+        self.mode_history.append((current_sim_time, new_mode))
+
+        return {
+            'mode': self.mode,
+            'diagnostic': diagnostic,
+            'recovery_dt': current_sim_time - self.recovery_start_time,
+            'waveoff_count': self.waveoff_count,
+            'diversion_target': self.diversion_target,
+            'last_event': trigger,
+            'should_abort': self.mode in ['GO_AROUND', 'DIVERSION_LANDING']
+        }
+
+    def compute_recovery_actions(self, lander_state: Dict, risk_map: RiskMapGenerator,
+                                 base_actions: Dict, dt: float) -> Dict:
+        pos = lander_state['position']
+        vel = lander_state['velocity']
+        att = lander_state['attitude']
+        actions = dict(base_actions)
+
+        if self.mode == 'ATTITUDE_RECOVERY':
+            kp, ki, kd = 2.5, 0.3, 0.8
+            self.attitude_pid_i = np.clip(self.attitude_pid_i + att * dt, -1.0, 1.0)
+            att_deriv = lander_state.get('angular_velocity', np.zeros(3))
+            att_torque = -(kp * att + ki * self.attitude_pid_i + kd * att_deriv)
+            actions['attitude_correction'] = np.clip(att_torque, -1.0, 1.0).tolist()
+            actions['thrust_scale'] = max(actions['thrust_scale'], 0.65)
+            actions['lateral_thrust'] = [0.0, 0.0]
+
+        elif self.mode == 'ABORT_AND_HOVER':
+            target_alt = 60.0
+            terrain_h = 0.0
+            err_h = target_alt - (pos[1] - terrain_h)
+            thr = np.clip(0.5 + err_h * 0.05 - vel[1] * 0.3, 0.3, 1.0)
+            actions['thrust_scale'] = thr
+            lat_err = np.array([-pos[0] * 0.05, -pos[2] * 0.05])
+            actions['lateral_thrust'] = np.clip(lat_err - vel[[0, 2]] * 0.2, -0.5, 0.5).tolist()
+
+        elif self.mode == 'GO_AROUND':
+            terrain_h = 0.0
+            altitude = pos[1] - terrain_h
+            climb_target = 80.0
+            err_h = climb_target - altitude
+            thr = np.clip(0.7 + err_h * 0.03 - vel[1] * 0.25, 0.6, 1.0)
+            actions['thrust_scale'] = thr
+            push_away = np.array([0.0, 0.0])
+            if altitude > 20.0:
+                sx, sz, _ = risk_map.find_safe_landing_spot(pos[0], pos[2], 25.0)
+                push_away = np.array([(sx - pos[0]) * 0.02, (sz - pos[2]) * 0.02])
+            actions['lateral_thrust'] = np.clip(push_away, -0.4, 0.4).tolist()
+            att_torque = np.clip(-att * 3.0, -0.3, 0.3)
+            actions['attitude_correction'] = att_torque.tolist()
+
+        elif self.mode == 'DIVERSION_LANDING' and self.diversion_target is not None:
+            tx, tz = self.diversion_target
+            terrain_h = 0.0
+            altitude = pos[1] - terrain_h
+            dx = np.array([tx - pos[0], tz - pos[2]])
+            target_vxy = np.clip(dx * 0.15, -4.0, 4.0)
+            curr_vxy = vel[[0, 2]]
+            lat_ctrl = np.clip((target_vxy - curr_vxy) * 0.25 + dx * 0.02, -0.5, 0.5)
+            actions['lateral_thrust'] = lat_ctrl.tolist()
+
+            target_alt = max(15.0, altitude - 3.0 * dt) if altitude > 5 else altitude - 1.0 * dt
+            err_h = target_alt - altitude
+            thr = np.clip(0.45 + err_h * 0.06 - vel[1] * 0.3, 0.25, 1.0)
+            actions['thrust_scale'] = thr
+
+        elif self.mode == 'EMERGENCY_TOUCHDOWN':
+            terrain_h = 0.0
+            altitude = pos[1] - terrain_h
+            target_vel = -3.0 if altitude < 5 else -5.0
+            err_v = target_vel - vel[1]
+            thr = np.clip(0.5 + err_v * 0.15, 0.3, 1.0)
+            actions['thrust_scale'] = thr
+            att_torque = np.clip(-att * 4.0, -0.35, 0.35)
+            actions['attitude_correction'] = att_torque.tolist()
+
+        return actions
+
+    def reset(self):
+        self.mode = 'NORMAL'
+        self.mode_history.clear()
+        self.triggered_events.clear()
+        self.recovery_start_time = 0.0
+        self.diversion_target = None
+        self.waveoff_count = 0
+        self.attitude_pid_i.fill(0)
+        self.position_pid_i.fill(0)
+
+    def get_report(self) -> Dict:
+        return {
+            'current_mode': self.mode,
+            'waveoff_count': self.waveoff_count,
+            'events': self.triggered_events[-20:],
+            'total_events': len(self.triggered_events),
+            'diversion_target': self.diversion_target
+        }
+
+
+class MultiLanderCoordinator:
+    def __init__(self, safe_separation: float = 12.0, collision_alarm_radius: float = 6.0):
+        self.landers: Dict[str, Dict] = {}
+        self.safe_separation = safe_separation
+        self.collision_alarm_radius = collision_alarm_radius
+        self.priority_queue: List[Tuple[int, str]] = []
+        self.conflicts_log = []
+        self.resolution_zones = {}
+
+    def register_lander(self, lander_id: str, initial_priority: int = 50):
+        if lander_id not in self.landers:
+            self.landers[lander_id] = {
+                'position': np.zeros(3),
+                'velocity': np.zeros(3),
+                'altitude': 0.0,
+                'priority': initial_priority,
+                'status': 'IDLE',
+                'hold': False,
+                'diversion_vector': np.zeros(2),
+                'last_update': 0.0
+            }
+            self.priority_queue.append((initial_priority, lander_id))
+            self.priority_queue.sort()
+
+    def remove_lander(self, lander_id: str):
+        self.landers.pop(lander_id, None)
+        self.priority_queue = [(p, l) for p, l in self.priority_queue if l != lander_id]
+
+    def update_lander_state(self, lander_id: str, position: np.ndarray,
+                            velocity: np.ndarray, altitude: float,
+                            status: str, current_time: float):
+        if lander_id in self.landers:
+            self.landers[lander_id]['position'] = np.array(position)
+            self.landers[lander_id]['velocity'] = np.array(velocity)
+            self.landers[lander_id]['altitude'] = altitude
+            self.landers[lander_id]['status'] = status
+            self.landers[lander_id]['last_update'] = current_time
+
+    def evaluate_conflicts(self, current_time: float,
+                           risk_map: RiskMapGenerator = None) -> Dict:
+        ids = list(self.landers.keys())
+        conflicts = []
+        resolutions = {}
+
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                id_a, id_b = ids[i], ids[j]
+                a, b = self.landers[id_a], self.landers[id_b]
+                dx_vec = a['position'] - b['position']
+                dx_vec[1] = 0.0
+                distance_xy = np.linalg.norm(dx_vec)
+                altitude_diff = abs(a['altitude'] - b['altitude'])
+                rel_vel = np.linalg.norm(a['velocity'] - b['velocity'])
+
+                severity = 0.0
+                if distance_xy < self.safe_separation:
+                    severity = 1.0 - distance_xy / self.safe_separation
+                    if altitude_diff < 15.0:
+                        severity *= 1.3
+                    if rel_vel > 8.0:
+                        severity *= 1.15
+                    severity = min(severity, 1.0)
+
+                if severity > 0.15:
+                    conflict = {
+                        'time': current_time,
+                        'landers': [id_a, id_b],
+                        'distance': float(distance_xy),
+                        'altitude_diff': float(altitude_diff),
+                        'severity': float(severity),
+                        'collision_risk': distance_xy < self.collision_alarm_radius
+                    }
+                    conflicts.append(conflict)
+                    prio_a = next((p for p, l in self.priority_queue if l == id_a), 999)
+                    prio_b = next((p for p, l in self.priority_queue if l == id_b), 999)
+
+                    if prio_a <= prio_b:
+                        yield_id, hold_id = id_b, id_a
+                    else:
+                        yield_id, hold_id = id_a, id_b
+
+                    away_dir = self.landers[yield_id]['position'] - self.landers[hold_id]['position']
+                    away_dir[1] = 0.0
+                    if np.linalg.norm(away_dir) > 1e-6:
+                        away_dir /= np.linalg.norm(away_dir)
+                    else:
+                        angle = np.random.random() * 2 * np.pi
+                        away_dir = np.array([np.cos(angle), 0.0, np.sin(angle)])
+
+                    lateral_push = away_dir[[0, 2]] * (1.0 - distance_xy / self.safe_separation) * 0.4
+                    climb_penalty = 0.0 if a['status'] == 'LANDING' and b['status'] != 'LANDING' else 0.0
+
+                    resolutions[yield_id] = {
+                        'type': 'YIELD',
+                        'lateral_avoidance': np.clip(lateral_push, -0.5, 0.5).tolist(),
+                        'thrust_modifier': 1.0 + climb_penalty,
+                        'conflict_with': hold_id,
+                        'severity': float(severity)
+                    }
+                    resolutions[hold_id] = {
+                        'type': 'HOLD_PRIORITY',
+                        'lateral_avoidance': [0.0, 0.0],
+                        'thrust_modifier': 1.0,
+                        'conflict_with': yield_id,
+                        'severity': float(severity)
+                    }
+
+                    if severity > 0.7:
+                        self.conflicts_log.append(conflict)
+
+        for lid in self.landers:
+            if lid not in resolutions:
+                resolutions[lid] = {
+                    'type': 'CLEAR',
+                    'lateral_avoidance': [0.0, 0.0],
+                    'thrust_modifier': 1.0,
+                    'conflict_with': None,
+                    'severity': 0.0
+                }
+
+        if risk_map is not None:
+            for lid, info in self.landers.items():
+                local_risk = risk_map.get_risk_at(info['position'][0], info['position'][2])
+                if local_risk > 0.5:
+                    sx, sz, _ = risk_map.find_safe_landing_spot(
+                        info['position'][0], info['position'][2], 10.0
+                    )
+                    rx, rz = sx - info['position'][0], sz - info['position'][2]
+                    rnorm = np.sqrt(rx ** 2 + rz ** 2) + 1e-6
+                    r_vec = np.array([rx / rnorm, rz / rnorm]) * local_risk * 0.3
+                    if lid in resolutions:
+                        resolutions[lid]['lateral_avoidance'] = (
+                            np.array(resolutions[lid]['lateral_avoidance']) + r_vec
+                        ).clip(-0.5, 0.5).tolist()
+
+        return {
+            'conflicts': conflicts,
+            'resolutions': resolutions,
+            'active_landers': len(self.landers),
+            'total_conflicts_logged': len(self.conflicts_log)
+        }
+
+    def set_priority(self, lander_id: str, priority: int):
+        self.priority_queue = [(p, l) for p, l in self.priority_queue if l != lander_id]
+        self.priority_queue.append((priority, lander_id))
+        self.priority_queue.sort()
+        if lander_id in self.landers:
+            self.landers[lander_id]['priority'] = priority
+
+
 class SPHEngine:
     def __init__(self, params: LunarSoilParams = None):
         self.params = params or LunarSoilParams()
@@ -161,6 +867,20 @@ class SPHEngine:
         self._init_soil_particles()
 
         self.lander_rk4 = RK4Integrator(self._lander_acceleration)
+
+        self.landing_policy = LandingPolicyNetwork()
+        self.risk_map = RiskMapGenerator(resolution=64, world_size=100.0)
+        self.failsafe = FailsafeController()
+        self.multi_lander_coordinator = MultiLanderCoordinator()
+        self.multi_landers: Dict[str, Dict] = {}
+
+        self._rl_prev_lander_state = None
+        self._rl_prev_state_encoded = None
+        self._rl_prev_action = None
+        self._rl_episode_reward = 0.0
+        self._ai_mode_enabled = True
+        self._failsafe_last_report = None
+        self._coordination_last_result = None
 
     def _lander_acceleration(self, pos: np.ndarray, vel: np.ndarray, t: float, thrust: float) -> np.ndarray:
         gravity = np.array([0.0, -self.params.GRAVITY, 0.0])
@@ -527,6 +1247,7 @@ class SPHEngine:
 
         terrain_h = self.get_terrain_height(state['position'][0], state['position'][2])
         altitude = state['position'][1] - terrain_h
+        state['altitude'] = altitude
 
         state['thrust_prev'] = state['thrust']
         hover_throttle = 0.0
@@ -558,6 +1279,85 @@ class SPHEngine:
                 state['thrust'] = 0.0
         else:
             state['thrust'] = 0.0
+
+        rl_action = {'thrust_scale': 1.0, 'attitude_correction': [0.0, 0.0, 0.0],
+                     'lateral_thrust': [0.0, 0.0], 'q_values': [0, 0, 0, 0, 0]}
+        rl_loss = None
+
+        if self._ai_mode_enabled:
+            risk_fn = self.risk_map.get_risk_at
+            encoded_state = self.landing_policy.encode_state(
+                state, self.get_terrain_height, risk_fn
+            )
+            rl_action = self.landing_policy.select_action(encoded_state, training=True)
+
+            scale = rl_action['thrust_scale']
+            base_thrust = state['thrust'] / 10000.0
+            modified_throttle = base_thrust * (0.7 + 0.6 * scale)
+            modified_throttle = np.clip(modified_throttle, 0.0, 1.0)
+            state['thrust'] = modified_throttle * 10000.0 * (state['mass'] / 1200.0)
+
+            lat_thr = np.array(rl_action.get('lateral_thrust', [0.0, 0.0]), dtype=np.float64)
+            state['velocity'][0] += lat_thr[0] * dt * 2.5
+            state['velocity'][2] += lat_thr[1] * dt * 2.5
+
+            if self._rl_prev_state_encoded is not None and self._rl_prev_action is not None:
+                prev_copy = dict(state)
+                prev_copy['position'] = self._rl_prev_lander_state['position'].copy()
+                prev_copy['velocity'] = self._rl_prev_lander_state['velocity'].copy()
+                prev_copy['attitude'] = self._rl_prev_lander_state['attitude'].copy()
+                prev_copy['landed'] = self._rl_prev_lander_state.get('landed', False)
+                prev_copy['fuel'] = self._rl_prev_lander_state.get('fuel', 100.0)
+                reward, done = self.landing_policy.compute_reward(
+                    prev_copy, state, self.get_terrain_height, risk_fn
+                )
+                self.landing_policy.store_experience(
+                    self._rl_prev_state_encoded, self._rl_prev_action,
+                    reward, encoded_state, done
+                )
+                self._rl_episode_reward += reward
+                if done:
+                    self.landing_policy.finish_episode(self._rl_episode_reward)
+                    self._rl_episode_reward = 0.0
+
+            rl_loss = self.landing_policy.train_step(batch_size=32)
+            self._rl_prev_state_encoded = encoded_state.copy()
+            self._rl_prev_action = dict(rl_action)
+            self._rl_prev_lander_state = {
+                'position': state['position'].copy(),
+                'velocity': state['velocity'].copy(),
+                'attitude': state['attitude'].copy(),
+                'landed': state.get('landed', False),
+                'fuel': state.get('fuel', 100.0)
+            }
+
+        failsafe_result = self.failsafe.evaluate(state, self.risk_map, self.time)
+        self._failsafe_last_report = failsafe_result
+        recovery_actions = self.failsafe.compute_recovery_actions(
+            state, self.risk_map, rl_action, dt
+        )
+        fs_thrust = recovery_actions.get('thrust_scale', 1.0)
+        state['thrust'] *= np.clip(fs_thrust, 0.2, 1.5)
+        fs_lat = np.array(recovery_actions.get('lateral_thrust', [0.0, 0.0]), dtype=np.float64)
+        state['velocity'][0] += fs_lat[0] * dt * 3.0
+        state['velocity'][2] += fs_lat[1] * dt * 3.0
+        fs_att = np.array(recovery_actions.get('attitude_correction', [0.0, 0.0, 0.0]), dtype=np.float64)
+        state['angular_velocity'] += fs_att * dt * 5.0
+
+        coord_result = self.multi_lander_coordinator.evaluate_conflicts(self.time, self.risk_map)
+        self._coordination_last_result = coord_result
+        main_id = 'lander_main'
+        if main_id not in self.multi_lander_coordinator.landers:
+            self.multi_lander_coordinator.register_lander(main_id, initial_priority=1)
+        self.multi_lander_coordinator.update_lander_state(
+            main_id, state['position'], state['velocity'], altitude,
+            'LANDING' if altitude < 50 else 'CRUISE', self.time
+        )
+        coord_resolution = coord_result['resolutions'].get(main_id, {})
+        coord_lat = np.array(coord_resolution.get('lateral_avoidance', [0.0, 0.0]), dtype=np.float64)
+        state['velocity'][0] += coord_lat[0] * dt * 4.0
+        state['velocity'][2] += coord_lat[1] * dt * 4.0
+        state['thrust'] *= coord_resolution.get('thrust_modifier', 1.0)
 
         current_thrust = state['thrust']
 
@@ -843,6 +1643,10 @@ class SPHEngine:
 
         substeps, dt_actual = self._compute_substeps(frame_dt)
 
+        lander_positions = [self.lander_state['position'].copy()]
+        for mid, mi in self.multi_landers.items():
+            lander_positions.append(mi['state']['position'].copy())
+
         for _ in range(substeps):
             neighbors, max_vel = self._compute_density_pressure()
             max_acc = self._compute_forces(neighbors)
@@ -854,6 +1658,7 @@ class SPHEngine:
             self._enforce_boundary(dt_use)
             self._update_dust_particles(dt_use)
             self._update_lander_rk4(dt_use)
+            self.risk_map.update(dt_use, lander_positions)
 
             self.time += dt_use
             self.accumulated_time += dt_use
@@ -956,6 +1761,45 @@ class SPHEngine:
                 'dust_count': dust_count,
                 'cfl_dt': self.dt,
                 'cfl_adjustments': self.cfl_adjust_count
+            },
+            'ai': {
+                'mode_enabled': self._ai_mode_enabled,
+                'rl_policy': self.landing_policy.get_stats(),
+                'failsafe': self.failsafe.get_report(),
+                'coordination': self._coordination_last_result or {
+                    'conflicts': [],
+                    'resolutions': {},
+                    'active_landers': 1,
+                    'total_conflicts_logged': 0
+                },
+                'risk_map': {
+                    'resolution': self.risk_map.resolution,
+                    'world_size': self.risk_map.world_size,
+                    'grid': self.risk_map.risk_grid[::2, ::2].flatten().tolist(),
+                    'craters': self.risk_map.crater_risks,
+                    'rocks': self.risk_map.rocks,
+                    'dynamic_zones': self.risk_map.dynamic_zones,
+                    'local_risk_at_lander': float(
+                        self.risk_map.get_risk_at(
+                            self.lander_state['position'][0],
+                            self.lander_state['position'][2]
+                        )
+                    ),
+                    'safe_radius': float(self.risk_map.get_safe_radius(
+                        self.lander_state['position'][0],
+                        self.lander_state['position'][2]
+                    ))
+                },
+                'episode_reward': self._rl_episode_reward
+            },
+            'multi_landers': {
+                mid: {
+                    'position': mi['state']['position'].tolist(),
+                    'velocity': mi['state']['velocity'].tolist(),
+                    'status': mi.get('status', 'IDLE'),
+                    'priority': mi.get('priority', 50)
+                }
+                for mid, mi in self.multi_landers.items()
             }
         }
 
@@ -1008,6 +1852,17 @@ class SPHEngine:
             'substep_correction': 0.0
         }
         self._init_soil_particles()
+
+        self.failsafe.reset()
+        self.risk_map = RiskMapGenerator(resolution=64, world_size=100.0)
+        self.multi_landers.clear()
+        self.multi_lander_coordinator = MultiLanderCoordinator()
+        self._rl_prev_lander_state = None
+        self._rl_prev_state_encoded = None
+        self._rl_prev_action = None
+        self._rl_episode_reward = 0.0
+        self._failsafe_last_report = None
+        self._coordination_last_result = None
 
     def set_lander_position(self, x: float, y: float, z: float):
         pos = np.array([x, y, z], dtype=np.float64)

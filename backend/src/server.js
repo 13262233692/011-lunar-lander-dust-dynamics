@@ -6,6 +6,7 @@ const path = require('path');
 
 const SimulationBridge = require('./simulationBridge');
 const MissionScheduler = require('./missionScheduler');
+const TaskGraphPlanner = require('./taskGraphPlanner');
 
 const PORT = process.env.BACKEND_PORT || 3000;
 const FRONTEND_PORT = process.env.FRONTEND_PORT || 5173;
@@ -30,6 +31,7 @@ const io = new SocketIOServer(server, {
 
 const simBridge = new SimulationBridge();
 const scheduler = new MissionScheduler(simBridge);
+const taskPlanner = new TaskGraphPlanner(100, 40);
 
 app.get('/api/health', (req, res) => {
     res.json({
@@ -127,6 +129,60 @@ app.get('/api/stats', (req, res) => {
         ...scheduler.getStats(),
         sim: simBridge.getStatus()
     });
+});
+
+app.get('/api/taskgraph', (req, res) => {
+    res.json({
+        summary: taskPlanner.getTaskGraphSummary(),
+        activeTasks: taskPlanner.getActiveTasks()
+    });
+});
+
+app.get('/api/taskgraph/grid', (req, res) => {
+    res.json(taskPlanner.getPlanningGrid());
+});
+
+app.post('/api/taskgraph/plan', (req, res) => {
+    try {
+        const { start, goal, type = 'LANDING', params = {} } = req.body || {};
+        if (!start || !goal) {
+            return res.status(400).json({ error: 'start and goal required' });
+        }
+        const task = taskPlanner.createTask(type, start, goal, params);
+        io.emit('taskgraph:task_created', { task });
+        res.status(201).json({ task });
+    } catch (e) {
+        res.status(400).json({ error: e.message });
+    }
+});
+
+app.post('/api/taskgraph/replan/:taskId', (req, res) => {
+    try {
+        const { currentX, currentZ } = req.body || {};
+        const task = taskPlanner.taskGraph.activeTasks.get(req.params.taskId);
+        if (!task) return res.status(404).json({ error: 'Task not found' });
+        const result = taskPlanner.replanIfNecessary(
+            req.params.taskId,
+            currentX ?? task.start.x,
+            currentZ ?? task.start.z,
+            task.currentPath
+        );
+        io.emit('taskgraph:replan', { taskId: req.params.taskId, result });
+        res.json({ result });
+    } catch (e) {
+        res.status(400).json({ error: e.message });
+    }
+});
+
+app.post('/api/taskgraph/obstacle', (req, res) => {
+    try {
+        const { x, z, radius, severity = 1.0 } = req.body || {};
+        taskPlanner.addObstacle(x, z, radius, severity);
+        io.emit('taskgraph:obstacle_added', { x, z, radius, severity });
+        res.json({ success: true });
+    } catch (e) {
+        res.status(400).json({ error: e.message });
+    }
 });
 
 io.on('connection', (socket) => {
@@ -255,13 +311,51 @@ simBridge.on('state', ({ data, latencyMs, timestamp, missionId }) => {
     if (missionId) {
         scheduler.addTelemetry(missionId, data, latencyMs);
     }
+
+    if (data?.ai?.risk_map?.grid) {
+        const rl = data.ai.risk_map.grid.length;
+        const side = Math.floor(Math.sqrt(rl));
+        if (side * side === rl) {
+            try {
+                taskPlanner.updateRiskFromSim(data.ai.risk_map.grid, side, data.ai.risk_map.world_size || 100);
+            } catch (_) {}
+        }
+        data.ai.risk_map.craters?.forEach(c => {
+            if (c.x !== undefined && c.z !== undefined && c.radius) {
+                taskPlanner.addObstacle(c.x, c.z, c.radius * 0.8, (c.severity || 0.5) * 0.6);
+            }
+        });
+    }
+
+    if (data?.lander?.position) {
+        const activeTasks = taskPlanner.getActiveTasks();
+        activeTasks.forEach(task => {
+            if (!missionId || task.landerId === missionId) {
+                const update = taskPlanner.updateTaskProgress(
+                    task.id, data.lander.position[0], data.lander.position[2]
+                );
+                if (update && Math.random() < 0.05) {
+                    const replan = taskPlanner.replanIfNecessary(
+                        task.id, data.lander.position[0], data.lander.position[2], task.currentPath
+                    );
+                    if (replan.replanned) {
+                        io.emit('taskgraph:replan', { taskId: task.id, result: replan });
+                    }
+                }
+                if (update?.progress >= 0.98 && data.lander.landed) {
+                    taskPlanner.completeTask(task.id, true, { lander_position: data.lander.position });
+                }
+            }
+        });
+    }
     
     io.emit('sim:state', {
         data,
         latencyMs,
         timestamp,
         missionId,
-        activeMission: scheduler.getActiveMission()
+        activeMission: scheduler.getActiveMission(),
+        taskgraph: taskPlanner.getTaskGraphSummary()
     });
 });
 

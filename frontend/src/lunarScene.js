@@ -1129,6 +1129,198 @@ class LunarScene {
         };
         animateFly();
     }
+
+    buildRiskHeatmap(riskData) {
+        if (this.riskHeatmapMesh) {
+            this.scene.remove(this.riskHeatmapMesh);
+            this.riskHeatmapMesh.geometry?.dispose?.();
+            this.riskHeatmapMesh.material?.dispose?.();
+        }
+        if (!riskData?.grid?.length) return;
+
+        const { grid = [], worldSize = 100, resolution = 32 } = riskData;
+        const side = Math.floor(Math.sqrt(grid.length));
+        if (side * side !== grid.length) return;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = side;
+        canvas.height = side;
+        const ctx = canvas.getContext('2d');
+        const imgData = ctx.createImageData(side, side);
+
+        for (let i = 0; i < grid.length; i++) {
+            const r = Math.min(1.0, grid[i]);
+            let R, G, B;
+            if (r < 0.3) { R = 0; G = r / 0.3; B = 0.7 - r; }
+            else if (r < 0.6) { const t = (r - 0.3) / 0.3; R = t; G = 0.8 - t * 0.6; B = 0; }
+            else { R = 1.0; G = Math.max(0, 1.0 - (r - 0.6) * 2); B = 0; }
+            const alpha = 0.18 + r * 0.35;
+            imgData.data[i * 4] = Math.floor(R * 255);
+            imgData.data[i * 4 + 1] = Math.floor(G * 255);
+            imgData.data[i * 4 + 2] = Math.floor(B * 255);
+            imgData.data[i * 4 + 3] = Math.floor(alpha * 255);
+        }
+        ctx.putImageData(imgData, 0, 0);
+
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.needsUpdate = true;
+        const geo = new THREE.PlaneGeometry(worldSize, worldSize, 1, 1);
+        geo.rotateX(-Math.PI / 2);
+        const mat = new THREE.MeshBasicMaterial({
+            map: tex, transparent: true, opacity: 0.85,
+            depthWrite: false, side: THREE.DoubleSide
+        });
+        this.riskHeatmapMesh = new THREE.Mesh(geo, mat);
+        this.riskHeatmapMesh.position.y = 0.08;
+        this.scene.add(this.riskHeatmapMesh);
+
+        this._addRiskMarkers(riskData);
+    }
+
+    _addRiskMarkers(riskData) {
+        this._clearRiskMarkers();
+        const addMesh = (x, z, radius, color, opacity = 0.55) => {
+            const ring = new THREE.Mesh(
+                new THREE.RingGeometry(radius * 0.92, radius, 48),
+                new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false })
+            );
+            ring.rotation.x = -Math.PI / 2;
+            ring.position.set(x, 0.12, z);
+            this.riskMarkerGroup.add(ring);
+
+            const disk = new THREE.Mesh(
+                new THREE.CircleGeometry(radius * 0.9, 32),
+                new THREE.MeshBasicMaterial({ color, transparent: true, opacity: opacity * 0.25, side: THREE.DoubleSide, depthWrite: false })
+            );
+            disk.rotation.x = -Math.PI / 2;
+            disk.position.set(x, 0.1, z);
+            this.riskMarkerGroup.add(disk);
+        };
+
+        if (!this.riskMarkerGroup) {
+            this.riskMarkerGroup = new THREE.Group();
+            this.scene.add(this.riskMarkerGroup);
+        }
+        this._clearRiskMarkers(true);
+
+        (riskData.craters || []).forEach(c => {
+            const rad = c.radius || 3;
+            addMesh(c.x, c.z, rad, 0xff4444, 0.5);
+        });
+        (riskData.rocks || []).forEach(r => {
+            const rad = (r.radius || 1) * 2.2;
+            addMesh(r.x, r.z, rad, 0xffaa44, 0.55);
+        });
+        (riskData.dynamic_zones || []).forEach(d => {
+            addMesh(d.x, d.z, d.radius || 4, d.type === 'wake_turbulence' ? 0x8844ff : 0x66ffff, 0.4);
+        });
+    }
+
+    _clearRiskMarkers(keepGroup = false) {
+        if (!this.riskMarkerGroup) return;
+        while (this.riskMarkerGroup.children.length > 0) {
+            const child = this.riskMarkerGroup.children[0];
+            this.riskMarkerGroup.remove(child);
+            child.geometry?.dispose?.();
+            child.material?.dispose?.();
+        }
+        if (!keepGroup) {
+            this.scene.remove(this.riskMarkerGroup);
+            this.riskMarkerGroup = null;
+        }
+    }
+
+    buildTaskPath(waypoints, color = 0x00ffaa) {
+        if (!waypoints || waypoints.length < 2) return;
+        this.clearTaskPath();
+        const pts = waypoints.map(w => {
+            const y = this._getTerrainHeightAt(w.x, w.z) || 0;
+            return new THREE.Vector3(w.x, y + 0.6, w.z);
+        });
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const mat = new THREE.LineDashedMaterial({
+            color, dashSize: 0.8, gapSize: 0.4,
+            linewidth: 2, transparent: true, opacity: 0.9
+        });
+        this.taskPathLine = new THREE.Line(geo, mat);
+        this.taskPathLine.computeLineDistances();
+        this.scene.add(this.taskPathLine);
+
+        const startWp = waypoints[0], endWp = waypoints[waypoints.length - 1];
+        const markerGeo = new THREE.SphereGeometry(0.5, 16, 16);
+        this.taskPathStart = new THREE.Mesh(markerGeo, new THREE.MeshBasicMaterial({ color: 0x00ff66 }));
+        this.taskPathStart.position.set(startWp.x, (this._getTerrainHeightAt(startWp.x, startWp.z) || 0) + 0.8, startWp.z);
+        this.scene.add(this.taskPathStart);
+        this.taskPathEnd = new THREE.Mesh(markerGeo, new THREE.MeshBasicMaterial({ color: 0xff6600 }));
+        this.taskPathEnd.position.set(endWp.x, (this._getTerrainHeightAt(endWp.x, endWp.z) || 0) + 0.8, endWp.z);
+        this.scene.add(this.taskPathEnd);
+    }
+
+    clearTaskPath() {
+        [this.taskPathLine, this.taskPathStart, this.taskPathEnd].forEach(m => {
+            if (m) {
+                this.scene.remove(m);
+                m.geometry?.dispose?.();
+                m.material?.dispose?.();
+            }
+        });
+        this.taskPathLine = this.taskPathStart = this.taskPathEnd = null;
+    }
+
+    updateFailsafeVisuals(failsafe) {
+        if (!failsafe) return;
+        if (!this.failsafeIndicator) {
+            const geo = new THREE.RingGeometry(3.2, 3.6, 48);
+            const mat = new THREE.MeshBasicMaterial({
+                color: 0x00ff88, transparent: true, opacity: 0.7, side: THREE.DoubleSide, depthWrite: false
+            });
+            this.failsafeIndicator = new THREE.Mesh(geo, mat);
+            this.failsafeIndicator.rotation.x = -Math.PI / 2;
+            this.scene.add(this.failsafeIndicator);
+        }
+        if (!this.failsafeStatusText) {
+            const cvs = document.createElement('canvas');
+            cvs.width = 256;
+            cvs.height = 64;
+            const c = cvs.getContext('2d');
+            c.fillStyle = 'rgba(10,20,40,0.8)';
+            c.fillRect(0, 0, 256, 64);
+            c.fillStyle = '#aaffcc';
+            c.font = 'bold 22px sans-serif';
+            c.textAlign = 'center';
+            c.fillText('NORMAL', 128, 40);
+            const tex = new THREE.CanvasTexture(cvs);
+            this.failsafeStatusSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+            this.failsafeStatusSprite.scale.set(6, 1.5, 1);
+            this.scene.add(this.failsafeStatusSprite);
+        }
+        const mode = failsafe.current_mode || 'NORMAL';
+        let color = 0x00ff88;
+        let txtColor = '#aaffcc';
+        switch (mode) {
+            case 'ATTITUDE_RECOVERY': color = 0xffaa00; txtColor = '#ffdd88'; break;
+            case 'ABORT_AND_HOVER': color = 0x44aaff; txtColor = '#88ccff'; break;
+            case 'GO_AROUND': color = 0xff6644; txtColor = '#ffaa88'; break;
+            case 'DIVERSION_LANDING': color = 0xff44aa; txtColor = '#ffaacc'; break;
+            case 'EMERGENCY_TOUCHDOWN': color = 0xff2222; txtColor = '#ff8888'; break;
+        }
+        this.failsafeIndicator.material.color.setHex(color);
+        const lp = this.displayedLanderPos || this.landerMesh?.position;
+        if (lp) {
+            this.failsafeIndicator.position.set(lp.x, 0.35, lp.z);
+            this.failsafeStatusSprite.position.set(lp.x, lp.y + 5.5, lp.z);
+            const cvs = this.failsafeStatusSprite.material.map.image;
+            const c = cvs.getContext('2d');
+            c.clearRect(0, 0, 256, 64);
+            c.fillStyle = 'rgba(10,20,40,0.85';
+            c.fillRect(0, 0, 256, 64);
+            c.fillStyle = txtColor;
+            c.font = 'bold 20px sans-serif';
+            c.textAlign = 'center';
+            c.fillText(mode.replace(/_/g, ' '), 128, 38);
+            this.failsafeStatusSprite.material.map.needsUpdate = true;
+        }
+    }
 }
 
 export default LunarScene;

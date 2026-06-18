@@ -499,3 +499,132 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .modal-actions button {
   padding: 8px 18px;
 }
+
+.ai-panel {
+  border-top: 1px solid rgba(70, 130, 200, 0.18);
+  padding-top: 14px;
+  margin-top: 4px;
+}
+
+.ai-panel h3 {
+  color: #ffaa44;
+  margin-bottom: 10px;
+}
+
+.toggle-row {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  gap: 10px;
+}
+
+.toggle-row label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #a0b8d0;
+  cursor: pointer;
+  flex: 1;
+}
+
+.toggle-row input[type="checkbox"] {
+  accent-color: #ffaa44;
+  width: 14px;
+  height: 14px;
+}
+
+.ai-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.section-sub {
+  background: rgba(40, 60, 90, 0.22);
+  padding: 10px 12px;
+  border-radius: 8px;
+  margin-bottom: 8px;
+  border: 1px solid rgba(70, 130, 200, 0.12);
+}
+
+.sub-label {
+  font-size: 11px;
+  color: #90a8c0;
+  margin-bottom: 6px;
+  font-weight: 500;
+  letter-spacing: 0.3px;
+}
+
+.status.small {
+  padding: 6px 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+.status.warn {
+  background: rgba(255, 170, 68, 0.18);
+  border-color: rgba(255, 170, 68, 0.45);
+  color: #ffcc88;
+}
+
+.status.danger {
+  background: rgba(255, 80, 80, 0.2);
+  border-color: rgba(255, 120, 120, 0.5);
+  color: #ffaaaa;
+  animation: pulse-red 1.4s infinite;
+}
+
+@keyframes pulse-red {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 80, 80, 0.35); }
+  50% { box-shadow: 0 0 0 8px rgba(255, 80, 80, 0); }
+}
+
+.riskmeter {
+  height: 14px;
+  background: rgba(20, 40, 70, 0.6);
+  border-radius: 7px;
+  overflow: hidden;
+  margin-bottom: 8px;
+  border: 1px solid rgba(70, 130, 200, 0.15);
+}
+
+.riskmeter-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg,
+    #2ecb71 0%,
+    #f0c060 50%,
+    #ef4444 100%
+  );
+  transition: width 0.35s;
+  border-radius: 7px;
+}
+
+.value.small {
+  font-size: 12px;
+  font-weight: 600;
+  color: #90a8c0;
+}
+
+.taskgraph-info {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.taskgraph-info span {
+  font-size: 11px;
+  color: #8098b0;
+  background: rgba(60, 100, 150, 0.22);
+  padding: 4px 8px;
+  border-radius: 5px;
+}
+
+.taskgraph-info b {
+  color: #4aa8ff;
+  font-size: 12px;
+  margin-left: 3px;
+}

@@ -15,6 +15,12 @@ let terrainReady = false;
 let simConnected = false;
 let lastSimLatency = 0;
 let lastStateUpdate = 0;
+let riskMapBuilt = false;
+let lastTaskPathKey = '';
+let _failsafeReported = null;
+let _replanReported = 0;
+
+window.UIVisibility = { risk: true, taskPath: true };
 
 function init() {
     const canvas = document.getElementById('threeCanvas');
@@ -106,7 +112,7 @@ function connectSocket() {
         }
     });
 
-    socket.on('sim:state', ({ data, latencyMs, missionId, activeMission }) => {
+    socket.on('sim:state', ({ data, latencyMs, missionId, activeMission, taskgraph }) => {
         lastSimLatency = latencyMs || 0;
         lastStateUpdate = Date.now();
 
@@ -120,6 +126,53 @@ function connectSocket() {
                 data.lander.landed
             );
             updateTelemetryUI(data, latencyMs);
+        }
+
+        if (data.ai) {
+            updateAIUI(data.ai);
+
+            if (window.UIVisibility.risk && data.ai.risk_map?.grid) {
+                if (!riskMapBuilt) {
+                    lunarScene.buildRiskHeatmap(data.ai.risk_map);
+                    riskMapBuilt = true;
+                }
+            }
+
+            if (data.ai.failsafe) {
+                lunarScene.updateFailsafeVisuals(data.ai.failsafe);
+                const mode = data.ai.failsafe.current_mode;
+                if (mode && mode !== _failsafeReported) {
+                    _failsafeReported = mode;
+                    const name = mode.replace(/_/g, ' ');
+                    if (mode === 'NORMAL') log(`✅ 故障安全: ${name}`, 'info');
+                    else if (mode === 'ATTITUDE_RECOVERY') log(`⚖️ 触发姿态恢复控制`, 'warning');
+                    else if (mode === 'ABORT_AND_HOVER') log(`🛑 中止下降进入悬停`, 'warning');
+                    else if (mode === 'GO_AROUND') log(`🔄 复飞执行中`, 'warning');
+                    else if (mode === 'DIVERSION_LANDING') log(`↪️ 切换至备降点`, 'warning');
+                    else if (mode === 'EMERGENCY_TOUCHDOWN') log(`⚠️ 紧急迫降!`, 'error');
+                }
+                const wof = data.ai.failsafe.waveoff_count;
+                if (wof) document.getElementById('ai-waveoff').textContent = wof;
+            }
+        }
+
+        if (taskgraph?.active_tasks?.length) {
+            const tg = taskgraph;
+            const active = tg.active_tasks[0];
+            const key = `${active.id}:${(active.path || []).length}:${active.path_version || 0}`;
+            if (window.UIVisibility.taskPath && active.path && key !== lastTaskPathKey) {
+                lastTaskPathKey = key;
+                lunarScene.buildTaskPath(active.path, active.replanning ? 0xffaa44 : 0x00ffaa);
+            }
+            const replan = tg.replanning_count || 0;
+            if (replan > _replanReported) {
+                const d = replan - _replanReported;
+                for (let i = 0; i < d; i++) log(`🗺️ 任务路径动态重规划触发`, 'info');
+                _replanReported = replan;
+            }
+            setText('tg-active', tg.nodes?.active ?? tg.active_tasks.length);
+            setText('tg-done', tg.nodes?.completed ?? tg.completed_tasks ?? 0);
+            setText('tg-replan', tg.replanning_count || 0);
         }
 
         if (activeMission) {
@@ -161,6 +214,11 @@ function connectSocket() {
         cesiumViewer.reset();
         updateMissionStatus('待机中');
         log('🔄 任务已重置', 'info');
+        riskMapBuilt = false;
+        lastTaskPathKey = '';
+        _failsafeReported = null;
+        _replanReported = 0;
+        lunarScene.clearTaskPath();
     });
 
     socket.on('site:added', ({ data, sites: newSites }) => {
@@ -247,6 +305,53 @@ function updateTelemetryUI(data, latencyMs) {
 function setText(id, text) {
     const el = document.getElementById(id);
     if (el) el.textContent = text;
+}
+
+function updateAIUI(ai) {
+    if (ai.rl_policy) {
+        const rp = ai.rl_policy;
+        setText('ai-episode', rp.episode || '-');
+        setText('ai-steps', rp.train_steps || '-');
+        setText('ai-reward', typeof rp.avg_reward === 'number' ? rp.avg_reward.toFixed(3) : '-');
+        setText('ai-epsilon', typeof rp.epsilon === 'number' ? rp.epsilon.toFixed(3) : '-');
+    }
+
+    const fsEl = document.getElementById('ai-failsafe');
+    if (fsEl && ai.failsafe?.current_mode) {
+        const mode = ai.failsafe.current_mode;
+        const label = mode.replace(/_/g, ' ');
+        fsEl.textContent = label;
+        fsEl.className = 'status small';
+        if (mode === 'EMERGENCY_TOUCHDOWN') fsEl.classList.add('danger');
+        else if (['GO_AROUND', 'DIVERSION_LANDING'].includes(mode)) fsEl.classList.add('warn');
+        else if (['ATTITUDE_RECOVERY', 'ABORT_AND_HOVER'].includes(mode)) fsEl.classList.add('warn');
+    }
+
+    const risk = ai.failsafe?.local_risk ?? 0;
+    const meterFill = document.querySelector('#ai-riskmeter .riskmeter-fill');
+    if (meterFill) meterFill.style.width = `${Math.min(100, risk * 100).toFixed(0)}%`;
+
+    if (ai.coordination) {
+        const cd = ai.coordination;
+        const el = document.getElementById('coord-conflicts');
+        if (el) {
+            if (!cd.has_conflict) {
+                el.textContent = '无冲突 ✓';
+                el.style.color = '#7fe08f';
+            } else {
+                const ids = (cd.conflicts || []).map(c => c.lander_b).join(', ');
+                el.textContent = `冲突! ${ids}`;
+                el.style.color = '#f07070';
+            }
+        }
+    }
+
+    if (ai.taskgraph) {
+        const tg = ai.taskgraph;
+        setText('tg-active', tg.active_tasks || 0);
+        setText('tg-done', tg.completed_tasks || 0);
+        setText('tg-replan', tg.replanning_count || 0);
+    }
 }
 
 function updateMissionStatus(text, type = '') {
@@ -370,6 +475,18 @@ function bindUI() {
 
     document.getElementById('btn-view-split').addEventListener('click', () => {
         setViewMode('split');
+    });
+
+    document.getElementById('toggle-risk').addEventListener('change', (e) => {
+        window.UIVisibility.risk = e.target.checked;
+        if (lunarScene.riskHeatmapMesh) lunarScene.riskHeatmapMesh.visible = window.UIVisibility.risk;
+        if (lunarScene.riskMarkerGroup) lunarScene.riskMarkerGroup.visible = window.UIVisibility.risk;
+    });
+    document.getElementById('toggle-taskpath').addEventListener('change', (e) => {
+        window.UIVisibility.taskPath = e.target.checked;
+        if (lunarScene.taskPathLine) lunarScene.taskPathLine.visible = window.UIVisibility.taskPath;
+        if (lunarScene.taskPathStart) lunarScene.taskPathStart.visible = window.UIVisibility.taskPath;
+        if (lunarScene.taskPathEnd) lunarScene.taskPathEnd.visible = window.UIVisibility.taskPath;
     });
 }
 

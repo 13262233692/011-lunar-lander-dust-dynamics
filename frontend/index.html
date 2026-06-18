@@ -76,6 +76,52 @@
         <div id="mission-status" class="status">待机中</div>
         <div id="mission-log" class="log"></div>
       </div>
+
+      <div class="section ai-panel">
+        <h3>🤖 AI 决策系统</h3>
+        <div class="toggle-row">
+          <label><input type="checkbox" id="toggle-risk" checked /> 风险热力图</label>
+          <label><input type="checkbox" id="toggle-taskpath" checked /> 任务路径</label>
+        </div>
+        <div class="ai-grid">
+          <div class="telemetry-item">
+            <span class="label">RL 回合</span>
+            <span id="ai-episode" class="value">-</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">训练步数</span>
+            <span id="ai-steps" class="value">-</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">平均奖励</span>
+            <span id="ai-reward" class="value">-</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="label">探索率 ε</span>
+            <span id="ai-epsilon" class="value">-</span>
+          </div>
+        </div>
+        <div class="section-sub">
+          <div class="sub-label">🛡️ 故障安全:</div>
+          <div id="ai-failsafe" class="status small">NORMAL</div>
+          <div class="sub-label">⚠️ 本地风险:</div>
+          <div id="ai-riskmeter" class="riskmeter"><div class="riskmeter-fill"></div></div>
+          <div class="sub-label">🔄 复飞次数:</div>
+          <span id="ai-waveoff" class="value">0</span>
+        </div>
+        <div class="section-sub" id="taskgraph-section">
+          <div class="sub-label">🗺️ 任务图:</div>
+          <div class="taskgraph-info">
+            <span>活跃任务: <b id="tg-active">0</b></span>
+            <span>已完成: <b id="tg-done">0</b></span>
+            <span>重规划: <b id="tg-replan">0</b></span>
+          </div>
+        </div>
+        <div class="section-sub">
+          <div class="sub-label">🚧 协同避障:</div>
+          <div id="coord-conflicts" class="value small">无冲突</div>
+        </div>
+      </div>
     </div>
     
     <div id="view-toggle">
